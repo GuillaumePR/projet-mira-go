@@ -1,0 +1,36 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: notes_app
+      POSTGRES_PASSWORD: notes_app
+      POSTGRES_DB: notes_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - notes_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notes_app -d notes_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      API_ADDR: ":8080"
+      STORE_DRIVER: "postgres"
+      DATABASE_URL: "postgres://notes_app:notes_app@db:5432/notes_db?sslmode=disable"
+      ENRICHMENT_WORKERS: "4"
+      ENRICHMENT_QUEUE_SIZE: "256"
+      ENRICHMENT_TIMEOUT: "10s"
+    ports:
+      - "8080:8080"
+
+volumes:
+  notes_db_data:

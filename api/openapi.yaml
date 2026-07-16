@@ -1,0 +1,383 @@
+openapi: 3.0.3
+info:
+  title: API Notes — Projet fil rouge
+  description: >
+    API de gestion de notes (CRUD + recherche hybride full-text/vectorielle).
+    Stockage PostgreSQL + pgvector. Chaque création/modification de note
+    déclenche un enrichissement asynchrone (tags, résumé, score, embedding)
+    via un pool de workers interne (voir enrichment_status sur chaque note).
+  version: "2.0"
+servers:
+  - url: http://localhost:8080
+    description: Serveur local de développement
+
+tags:
+  - name: notes
+    description: Gestion des notes
+  - name: search
+    description: Recherche texte
+  - name: system
+    description: Endpoints techniques
+
+paths:
+  /healthz:
+    get:
+      tags: [system]
+      summary: Vérifier la disponibilité du service
+      operationId: healthCheck
+      responses:
+        "200":
+          description: Le service est opérationnel
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthEnvelope"
+
+  /api/v1/notes:
+    post:
+      tags: [notes]
+      summary: Créer une note
+      operationId: createNote
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateNoteInput"
+            examples:
+              default:
+                value:
+                  title: "Courses"
+                  content: "Acheter du pain et du lait"
+                  tags: ["maison"]
+      responses:
+        "201":
+          description: Note créée
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NoteEnvelope"
+        "400":
+          description: Payload invalide (JSON malformé ou validation échouée)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "408":
+          description: Corps de requête non reçu avant le timeout serveur
+        "500":
+          description: Erreur interne
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+
+    get:
+      tags: [notes]
+      summary: Lister les notes (paginé)
+      operationId: listNotes
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Liste des notes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NoteListEnvelope"
+        "400":
+          description: Paramètre de pagination invalide
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+
+  /api/v1/notes/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Identifiant de la note
+        schema:
+          type: string
+
+    get:
+      tags: [notes]
+      summary: Récupérer une note par son identifiant
+      operationId: getNote
+      responses:
+        "200":
+          description: Note trouvée
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NoteEnvelope"
+        "404":
+          description: Note introuvable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+
+    patch:
+      tags: [notes]
+      summary: Mettre à jour partiellement une note
+      operationId: updateNote
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateNoteInput"
+            examples:
+              default:
+                value:
+                  title: "Titre modifié"
+      responses:
+        "200":
+          description: Note mise à jour
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NoteEnvelope"
+        "400":
+          description: Payload invalide
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+        "404":
+          description: Note introuvable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+
+    delete:
+      tags: [notes]
+      summary: Supprimer une note
+      operationId: deleteNote
+      responses:
+        "204":
+          description: Suppression réussie (pas de contenu)
+        "404":
+          description: Note introuvable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+
+  /api/v1/search:
+    get:
+      tags: [search]
+      summary: Recherche hybride (full-text + similarité vectorielle) sur les notes
+      operationId: searchNotes
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: >
+            Terme recherché. Combine une recherche plein-texte (français,
+            ts_rank) et une similarité vectorielle cosinus contre les
+            embeddings des notes déjà enrichies ; les deux scores sont
+            pondérés (60% texte / 40% vecteur) pour le tri des résultats.
+          schema:
+            type: string
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Résultats de la recherche
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NoteListEnvelope"
+        "400":
+          description: Paramètre 'q' manquant ou pagination invalide
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorBody"
+
+components:
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Nombre maximum de résultats (défaut 20, max 100)
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Offset:
+      name: offset
+      in: query
+      required: false
+      description: Décalage de départ pour la pagination (défaut 0)
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+
+  schemas:
+    Note:
+      type: object
+      properties:
+        id:
+          type: string
+          example: "c4f6c3dcfe411346"
+        title:
+          type: string
+          example: "Courses"
+        content:
+          type: string
+          example: "Acheter du pain et du lait"
+        tags:
+          type: array
+          description: >
+            Fusion des tags fournis par le client ("user") et des tags
+            auto-générés par le pipeline d'enrichissement ("auto"). Le
+            détail de la source n'est pas exposé par l'API (uniquement
+            en base, table note_tags.source).
+          items:
+            type: string
+          example: ["maison", "courses"]
+        summary:
+          type: string
+          nullable: true
+          description: Résumé court généré automatiquement par l'enrichissement. Absent tant que enrichment_status n'est pas "done".
+          example: "Acheter du pain et du lait."
+        score:
+          type: number
+          format: double
+          nullable: true
+          description: Score heuristique (0 à 1) généré par l'enrichissement.
+          example: 0.63
+        enrichment_status:
+          type: string
+          enum: [pending, done, failed]
+          description: >
+            État du pipeline d'enrichissement asynchrone. "pending" juste
+            après un POST/PATCH, "done" une fois tags/summary/score/embedding
+            calculés et persistés, "failed" en cas d'erreur ou de timeout.
+        enrichment_error:
+          type: string
+          nullable: true
+          description: Présent uniquement si enrichment_status = "failed".
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required: [id, title, content, enrichment_status, created_at, updated_at]
+
+    CreateNoteInput:
+      type: object
+      properties:
+        title:
+          type: string
+          maxLength: 200
+        content:
+          type: string
+          maxLength: 10000
+        tags:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            maxLength: 50
+      required: [title, content]
+
+    UpdateNoteInput:
+      type: object
+      description: Au moins un champ doit être fourni.
+      properties:
+        title:
+          type: string
+          maxLength: 200
+        content:
+          type: string
+          maxLength: 10000
+        tags:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            maxLength: 50
+
+    Meta:
+      type: object
+      properties:
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+      required: [total, limit, offset]
+
+    NoteEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: "#/components/schemas/Note"
+      required: [data]
+
+    NoteListEnvelope:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Note"
+        meta:
+          $ref: "#/components/schemas/Meta"
+      required: [data, meta]
+
+    HealthEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            status:
+              type: string
+              example: "ok"
+
+    ErrorBody:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+              enum:
+                - validation_error
+                - not_found
+                - bad_request
+                - internal_error
+                - method_not_allowed
+                - timeout
+              example: "validation_error"
+            message:
+              type: string
+              example: "le payload envoyé est invalide"
+            details:
+              description: >
+                Présent uniquement pour le code validation_error : liste
+                des champs invalides ({field, message}).
+              type: array
+              items:
+                type: object
+                properties:
+                  field:
+                    type: string
+                  message:
+                    type: string
+          required: [code, message]
+      required: [error]
